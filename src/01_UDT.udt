@@ -1,0 +1,86 @@
+﻿TYPE "UDT_FilterConfig"
+VERSION : 0.1
+   STRUCT
+      valveTime : Time := T#3s;   // Vana açma/kapama süresi
+      backwashTime : Time := T#10s;   // Ters yıkama süresi (demo değeri)
+      rinseTime : Time := T#5s;   // Durulama süresi (demo değeri)
+      maxServiceTime : Time := T#5m;   // Bu süre sonunda basınçtan bağımsız yıka (demo değeri)
+      minServiceTime : Time := T#10s;   // Yıkamadan sonra bu süreden önce tekrar kirlenirse yıkama etkisiz sayılır
+      dpDelay : Time := T#3s;   // Yüksek fark basıncı gecikmesi
+      pumpFeedbackTime : Time := T#3s;   // Pompa geri bildirim süresi
+      dpSetpoint : Real := 0.8;   // Yıkama başlatma fark basıncı [bar]
+      dpRangeMax : Real := 2.5;   // Transmiter üst aralığı [bar]
+   END_STRUCT;
+
+END_TYPE
+
+TYPE "UDT_FilterManual"
+VERSION : 0.1
+   STRUCT
+      inletValve : Bool;   // Giriş vanası
+      outletValve : Bool;   // Çıkış vanası
+      backwashValve : Bool;   // Ters yıkama vanası
+      drainValve : Bool;   // Drenaj vanası
+   END_STRUCT;
+
+END_TYPE
+
+TYPE "UDT_StationCommand"
+VERSION : 0.1
+   STRUCT
+      autoMode : Bool := TRUE;   // 1 = otomatik, 0 = manuel
+      start : Bool;   // HMI butonu, PLC sıfırlar
+      stop : Bool;   // HMI butonu, PLC sıfırlar
+      reset : Bool;   // HMI butonu, PLC sıfırlar
+      wash1 : Bool;   // Filtre 1 yıkama isteği, PLC sıfırlar
+      wash2 : Bool;   // Filtre 2 yıkama isteği, PLC sıfırlar
+      manualPump : Bool;   // Manuel modda pompa
+      manual1 : "UDT_FilterManual";
+      manual2 : "UDT_FilterManual";
+   END_STRUCT;
+
+END_TYPE
+
+TYPE "UDT_StationInputs"
+VERSION : 0.1
+   STRUCT
+      eStopOk : Bool;   // Emniyet rölesinden bilgi sinyali, 1 = sağlam
+      levelOk : Bool;   // Besleme tankı seviyesi yeterli
+      pumpFeedback : Bool;   // Pompa kontaktör geri bildirimi
+      dpRaw1 : Int;   // Filtre 1 fark basıncı, 4-20 mA ham değer
+      dpRaw2 : Int;   // Filtre 2 fark basıncı, 4-20 mA ham değer
+   END_STRUCT;
+
+END_TYPE
+
+TYPE "UDT_FilterStatus"
+VERSION : 0.1
+   STRUCT
+      inletValve : Bool;
+      outletValve : Bool;
+      backwashValve : Bool;
+      drainValve : Bool;
+      inService : Bool;   // Vanalar açık, filtre hatta
+      washing : Bool;   // Yıkama sırası çalışıyor
+      washRequest : Bool;   // Yıkama bekliyor
+      washIneffective : Bool;   // Alarm: yıkama etkisiz
+      state : Int;   // 0 kapalı, 10 servis, 20 kapatma, 30 ters yıkama, 40 bekleme, 50 durulama
+      washCount : DInt;
+      serviceTime : Time;
+      dp : Real;   // [bar]
+   END_STRUCT;
+
+END_TYPE
+
+TYPE "UDT_StationStatus"
+VERSION : 0.1
+   STRUCT
+      running : Bool;   // Otomatik çalışma aktif
+      pumpRun : Bool;   // Pompa çıkışı
+      commonAlarm : Bool;
+      alarmWord : Word;   // HMI alarmları, bit listesi docs/HMI.md içinde
+      filter1 : "UDT_FilterStatus";
+      filter2 : "UDT_FilterStatus";
+   END_STRUCT;
+
+END_TYPE

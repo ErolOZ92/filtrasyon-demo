@@ -1,0 +1,425 @@
+﻿FUNCTION "FC_AnalogScale" : Void
+{ S7_Optimized_Access := 'TRUE' }
+VERSION : 0.1
+// 4-20 mA ham değeri mühendislik birimine çevirir, kablo kopmasını algılar
+   VAR_INPUT
+      raw : Int;
+      rangeMax : Real;
+   END_VAR
+
+   VAR_OUTPUT
+      value : Real;
+      fault : Bool;
+   END_VAR
+
+BEGIN
+	// S7 analog sınırları: 32511 üstü taşma, -4864 altı alt taşma
+	#fault := #raw > 32511 OR #raw < -4864;
+	IF #fault THEN
+	    #value := 0.0;
+	ELSE
+	    #value := INT_TO_REAL(#raw) / 27648.0 * #rangeMax;
+	END_IF;
+END_FUNCTION
+
+FUNCTION_BLOCK "FB_Pump"
+{ S7_Optimized_Access := 'TRUE' }
+VERSION : 0.1
+// Geri bildirim denetimli pompa
+   VAR_INPUT
+      command : Bool;
+      feedback : Bool;
+      reset : Bool;
+      feedbackTime : Time;
+   END_VAR
+
+   VAR_OUTPUT
+      run : Bool;
+      fault : Bool;
+   END_VAR
+
+   VAR
+      tonFeedback : TON_TIME;
+   END_VAR
+
+BEGIN
+	#tonFeedback(IN := #run AND NOT #feedback, PT := #feedbackTime);
+
+	IF #tonFeedback.Q THEN
+	    #fault := TRUE;
+	ELSIF #reset THEN
+	    #fault := FALSE;
+	END_IF;
+
+	#run := #command AND NOT #fault;
+END_FUNCTION_BLOCK
+
+FUNCTION_BLOCK "FB_Filter"
+{ S7_Optimized_Access := 'TRUE' }
+VERSION : 0.1
+// Tek filtrenin servis / ters yıkama / durulama sırası
+   VAR_INPUT
+      enable : Bool;   // İstasyon çalışıyor
+      manualMode : Bool;
+      pumpOn : Bool;   // Pompa gerçekten çalışıyor
+      grant : Bool;   // İstasyondan yıkama izni
+      washCommand : Bool;   // Operatör yıkama isteği
+      reset : Bool;
+      dp : Real;
+      dpValid : Bool;   // Ölçüm sağlam
+      dpEvaluate : Bool;   // İki filtre de hatta, ölçüm karşılaştırılabilir
+      config : "UDT_FilterConfig";
+      manual : "UDT_FilterManual";
+   END_VAR
+
+   VAR_OUTPUT
+      status : "UDT_FilterStatus";
+   END_VAR
+
+   VAR
+      state : Int;
+      statePrev : Int;
+      stepTime : Time;
+      washPending : Bool;
+      washedOnce : Bool;
+      ineffective : Bool;
+      inService : Bool;
+      washCount : DInt;
+      tonStep : TON_TIME;
+      tonDp : TON_TIME;
+      tonrService : TONR_TIME;
+   END_VAR
+
+   VAR CONSTANT
+      ST_OFF : Int := 0;
+      ST_SERVICE : Int := 10;
+      ST_CLOSE : Int := 20;
+      ST_BACKWASH : Int := 30;
+      ST_SETTLE : Int := 40;
+      ST_RINSE : Int := 50;
+   END_VAR
+
+BEGIN
+	// --- Adım zamanlayıcısı: durum değişince bir çevrim sıfırlanır ---
+	CASE #state OF
+	    #ST_BACKWASH:
+	        #stepTime := #config.backwashTime;
+	    #ST_RINSE:
+	        #stepTime := #config.rinseTime;
+	    ELSE
+	        #stepTime := #config.valveTime;
+	END_CASE;
+	#tonStep(IN := #state = #statePrev, PT := #stepTime);
+	#statePrev := #state;
+
+	// --- Durum makinesi ---
+	IF #manualMode OR NOT #enable THEN
+	    // Yarıda kalan yıkama için washPending korunur, yeniden başlayınca tekrarlanır
+	    #state := #ST_OFF;
+	ELSE
+	    CASE #state OF
+	        #ST_OFF:
+	            #state := #ST_SERVICE;
+	        #ST_SERVICE:
+	            IF #grant AND #washPending THEN
+	                #state := #ST_CLOSE;
+	            END_IF;
+	        #ST_CLOSE:
+	            IF #tonStep.Q THEN
+	                #state := #ST_BACKWASH;
+	            END_IF;
+	        #ST_BACKWASH:
+	            IF #tonStep.Q THEN
+	                #state := #ST_SETTLE;
+	            END_IF;
+	        #ST_SETTLE:
+	            IF #tonStep.Q THEN
+	                #state := #ST_RINSE;
+	            END_IF;
+	        #ST_RINSE:
+	            IF #tonStep.Q THEN
+	                #state := #ST_SERVICE;
+	                #washPending := FALSE;
+	                #washedOnce := TRUE;
+	                #washCount := #washCount + 1;
+	            END_IF;
+	        ELSE
+	            #state := #ST_OFF;
+	    END_CASE;
+	END_IF;
+
+	// Vanalar açılma süresini tamamlayınca filtre hatta sayılır
+	#inService := #state = #ST_SERVICE AND #statePrev = #ST_SERVICE AND #tonStep.Q;
+
+	// --- Yıkama istekleri ---
+	#tonrService(IN := #inService AND #pumpOn,
+	             R := #state = #ST_BACKWASH,
+	             PT := #config.maxServiceTime);
+	#tonDp(IN := #inService AND #dpEvaluate AND #dpValid AND #dp >= #config.dpSetpoint,
+	       PT := #config.dpDelay);
+
+	IF #tonDp.Q AND NOT #washPending AND NOT #ineffective THEN
+	    IF #washedOnce AND #tonrService.ET < #config.minServiceTime THEN
+	        #ineffective := TRUE;   // Peş peşe yıkama döngüsünü engeller
+	    ELSE
+	        #washPending := TRUE;
+	    END_IF;
+	END_IF;
+
+	IF #inService AND (#tonrService.Q OR #washCommand) THEN
+	    #washPending := TRUE;
+	END_IF;
+
+	IF #reset AND #ineffective THEN
+	    #ineffective := FALSE;
+	    #washPending := TRUE;   // Reset sonrası bir kez daha dene
+	END_IF;
+
+	// --- Vana çıkışları ---
+	IF #manualMode THEN
+	    #status.inletValve := #manual.inletValve;
+	    #status.outletValve := #manual.outletValve;
+	    // Ters yıkama yalnızca giriş ve çıkış kapalıyken açılabilir
+	    #status.backwashValve := #manual.backwashValve AND NOT #manual.inletValve AND NOT #manual.outletValve;
+	    #status.drainValve := #manual.drainValve AND NOT #manual.outletValve;
+	ELSE
+	    #status.inletValve := #state = #ST_SERVICE OR #state = #ST_RINSE;
+	    #status.outletValve := #state = #ST_SERVICE;
+	    #status.backwashValve := #state = #ST_BACKWASH;
+	    #status.drainValve := #state = #ST_BACKWASH OR #state = #ST_RINSE;
+	END_IF;
+
+	// --- Durum bilgisi ---
+	#status.inService := #inService;
+	#status.washing := #state >= #ST_CLOSE;
+	#status.washRequest := #washPending;
+	#status.washIneffective := #ineffective;
+	#status.state := #state;
+	#status.washCount := #washCount;
+	#status.serviceTime := #tonrService.ET;
+	#status.dp := #dp;
+END_FUNCTION_BLOCK
+
+FUNCTION_BLOCK "FB_FilterStation"
+{ S7_Optimized_Access := 'TRUE' }
+VERSION : 0.1
+// Pompa, iki filtre, yıkama sırası ve alarmlar
+   VAR_INPUT
+      command : "UDT_StationCommand";
+      inputs : "UDT_StationInputs";
+      config : "UDT_FilterConfig";
+   END_VAR
+
+   VAR_OUTPUT
+      status : "UDT_StationStatus";
+   END_VAR
+
+   VAR
+      pump : "FB_Pump";
+      filter1 : "FB_Filter";
+      filter2 : "FB_Filter";
+      tofValves : TOF_TIME;
+      tonManualPath : TON_TIME;
+      running : Bool;
+      almEStop : Bool;
+      almLevel : Bool;
+      lastWashed : Int;
+      dp1 : Real;
+      dp2 : Real;
+      dpFault1 : Bool;
+      dpFault2 : Bool;
+   END_VAR
+
+   VAR_TEMP
+      blocked : Bool;
+      pumpOn : Bool;
+      bothInService : Bool;
+      grant1 : Bool;
+      grant2 : Bool;
+      manualPath : Bool;
+      pumpCommand : Bool;
+   END_VAR
+
+BEGIN
+	// --- Analog girişler ---
+	"FC_AnalogScale"(raw := #inputs.dpRaw1, rangeMax := #config.dpRangeMax, value => #dp1, fault => #dpFault1);
+	"FC_AnalogScale"(raw := #inputs.dpRaw2, rangeMax := #config.dpRangeMax, value => #dp2, fault => #dpFault2);
+
+	// --- Durduran alarmlar (kilitli, reset ister) ---
+	IF NOT #inputs.eStopOk THEN
+	    #almEStop := TRUE;
+	ELSIF #command.reset THEN
+	    #almEStop := FALSE;
+	END_IF;
+
+	IF NOT #inputs.levelOk THEN
+	    #almLevel := TRUE;
+	ELSIF #command.reset THEN
+	    #almLevel := FALSE;
+	END_IF;
+
+	#blocked := #almEStop OR #almLevel OR #pump.fault;
+
+	// --- Çalışma kilidi: durdurma önceliklidir ---
+	IF #blocked OR #command.stop OR NOT #command.autoMode THEN
+	    #running := FALSE;
+	ELSIF #command.start THEN
+	    #running := TRUE;
+	END_IF;
+
+	// Durdurmada pompa hemen, vanalar gecikmeli kapanır
+	#tofValves(IN := #running, PT := #config.valveTime);
+
+	#pumpOn := #pump.run AND #inputs.pumpFeedback;
+	#bothInService := #filter1.status.inService AND #filter2.status.inService;
+
+	// --- Yıkama izni: aynı anda tek filtre, diğeri hatta olmalı ---
+	#grant1 := #running AND #pumpOn AND #bothInService AND #filter1.status.washRequest
+	    AND (NOT #filter2.status.washRequest OR #lastWashed <> 1);
+	#grant2 := #running AND #pumpOn AND #bothInService AND #filter2.status.washRequest AND NOT #grant1;
+	IF #grant1 THEN
+	    #lastWashed := 1;
+	ELSIF #grant2 THEN
+	    #lastWashed := 2;
+	END_IF;
+
+	#filter1(enable := #tofValves.Q,
+	         manualMode := NOT #command.autoMode,
+	         pumpOn := #pumpOn,
+	         grant := #grant1,
+	         washCommand := #command.wash1,
+	         reset := #command.reset,
+	         dp := #dp1,
+	         dpValid := NOT #dpFault1,
+	         dpEvaluate := #pumpOn AND #bothInService,
+	         config := #config,
+	         manual := #command.manual1);
+
+	#filter2(enable := #tofValves.Q,
+	         manualMode := NOT #command.autoMode,
+	         pumpOn := #pumpOn,
+	         grant := #grant2,
+	         washCommand := #command.wash2,
+	         reset := #command.reset,
+	         dp := #dp2,
+	         dpValid := NOT #dpFault2,
+	         dpEvaluate := #pumpOn AND #bothInService,
+	         config := #config,
+	         manual := #command.manual2);
+
+	// --- Pompa: kapalı vanaya basmasın diye açık bir yol şarttır ---
+	#manualPath := NOT #command.autoMode
+	    AND ((#filter1.status.inletValve AND #filter1.status.outletValve)
+	    OR (#filter2.status.inletValve AND #filter2.status.outletValve));
+	#tonManualPath(IN := #manualPath, PT := #config.valveTime);
+
+	IF #command.autoMode THEN
+	    #pumpCommand := #running AND (#filter1.status.inService OR #filter2.status.inService);
+	ELSE
+	    #pumpCommand := #command.manualPump AND #manualPath AND #tonManualPath.Q AND NOT #blocked;
+	END_IF;
+
+	#pump(command := #pumpCommand,
+	      feedback := #inputs.pumpFeedback,
+	      reset := #command.reset,
+	      feedbackTime := #config.pumpFeedbackTime);
+
+	// --- Durum ve alarmlar ---
+	#status.running := #running;
+	#status.pumpRun := #pump.run;
+	#status.filter1 := #filter1.status;
+	#status.filter2 := #filter2.status;
+
+	#status.alarmWord.%X0 := #almEStop;
+	#status.alarmWord.%X1 := #almLevel;
+	#status.alarmWord.%X2 := #pump.fault;
+	#status.alarmWord.%X3 := #dpFault1;
+	#status.alarmWord.%X4 := #dpFault2;
+	#status.alarmWord.%X5 := #filter1.status.washIneffective;
+	#status.alarmWord.%X6 := #filter2.status.washIneffective;
+	#status.commonAlarm := #status.alarmWord <> 16#0;
+END_FUNCTION_BLOCK
+
+FUNCTION_BLOCK "FB_Simulation"
+{ S7_Optimized_Access := 'TRUE' }
+VERSION : 0.1
+// PLCSIM için basit proses modeli. Gerçek tesiste kullanılmaz.
+   VAR_INPUT
+      status : "UDT_StationStatus";
+      rangeMax : Real;
+      eStopPressed : Bool;   // Test: acil stop
+      levelLow : Bool;   // Test: tank seviyesi düşük
+      pumpFail : Bool;   // Test: pompa geri bildirimi gelmez
+      wireBreak1 : Bool;   // Test: filtre 1 transmiter kablosu kopuk
+      noCleaning : Bool;   // Test: yıkama filtreyi temizlemez
+   END_VAR
+
+   VAR_OUTPUT
+      inputs : "UDT_StationInputs";
+   END_VAR
+
+   VAR
+      tonTick : TON_TIME;
+      tonPump : TON_TIME;
+      dirt1 : Real;
+      dirt2 : Real := 0.3;   // Filtreler farklı zamanlarda kirlensin
+   END_VAR
+
+   VAR_TEMP
+      pumpOn : Bool;
+      path1 : Bool;
+      path2 : Bool;
+      load : Real;
+      dpSim1 : Real;
+      dpSim2 : Real;
+   END_VAR
+
+BEGIN
+	#inputs.eStopOk := NOT #eStopPressed;
+	#inputs.levelOk := NOT #levelLow;
+
+	#tonPump(IN := #status.pumpRun AND NOT #pumpFail, PT := T#500ms);
+	#pumpOn := #tonPump.Q;
+	#inputs.pumpFeedback := #pumpOn;
+
+	#path1 := #pumpOn AND #status.filter1.inletValve AND #status.filter1.outletValve;
+	#path2 := #pumpOn AND #status.filter2.inletValve AND #status.filter2.outletValve;
+
+	// Tek filtre hattayken tüm debiyi o taşır
+	IF #path1 AND #path2 THEN
+	    #load := 1.0;
+	ELSE
+	    #load := 2.0;
+	END_IF;
+
+	#tonTick(IN := NOT #tonTick.Q, PT := T#100ms);
+	IF #tonTick.Q THEN
+	    IF #path1 THEN
+	        #dirt1 := #dirt1 + 0.002 * #load;
+	    ELSIF #pumpOn AND #status.filter1.backwashValve AND #status.filter1.drainValve AND NOT #noCleaning THEN
+	        #dirt1 := #dirt1 - 0.02;
+	    END_IF;
+	    IF #path2 THEN
+	        #dirt2 := #dirt2 + 0.002 * #load;
+	    ELSIF #pumpOn AND #status.filter2.backwashValve AND #status.filter2.drainValve AND NOT #noCleaning THEN
+	        #dirt2 := #dirt2 - 0.02;
+	    END_IF;
+	    #dirt1 := LIMIT(MN := 0.0, IN := #dirt1, MX := 1.0);
+	    #dirt2 := LIMIT(MN := 0.0, IN := #dirt2, MX := 1.0);
+	END_IF;
+
+	#dpSim1 := 0.0;
+	#dpSim2 := 0.0;
+	IF #path1 THEN
+	    #dpSim1 := (0.2 + #dirt1) * #load;
+	END_IF;
+	IF #path2 THEN
+	    #dpSim2 := (0.2 + #dirt2) * #load;
+	END_IF;
+
+	#inputs.dpRaw1 := REAL_TO_INT(LIMIT(MN := 0.0, IN := #dpSim1 / #rangeMax * 27648.0, MX := 27648.0));
+	#inputs.dpRaw2 := REAL_TO_INT(LIMIT(MN := 0.0, IN := #dpSim2 / #rangeMax * 27648.0, MX := 27648.0));
+	IF #wireBreak1 THEN
+	    #inputs.dpRaw1 := -32768;
+	END_IF;
+END_FUNCTION_BLOCK

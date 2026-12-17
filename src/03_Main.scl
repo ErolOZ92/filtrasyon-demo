@@ -1,0 +1,75 @@
+﻿DATA_BLOCK "DB_Station"
+{ S7_Optimized_Access := 'TRUE' }
+VERSION : 0.1
+NON_RETAIN
+   STRUCT
+      simulationOn : Bool := TRUE;   // 1 = PLCSIM modeli, 0 = gerçek girişler
+      simEStopPressed : Bool;
+      simLevelLow : Bool;
+      simPumpFail : Bool;
+      simWireBreak1 : Bool;
+      simNoCleaning : Bool;
+      command : "UDT_StationCommand";
+      config : "UDT_FilterConfig";
+      inputs : "UDT_StationInputs";
+      status : "UDT_StationStatus";
+   END_STRUCT;
+
+BEGIN
+
+END_DATA_BLOCK
+
+DATA_BLOCK "iDB_FilterStation"
+{ S7_Optimized_Access := 'TRUE' }
+VERSION : 0.1
+NON_RETAIN
+"FB_FilterStation"
+
+BEGIN
+
+END_DATA_BLOCK
+
+DATA_BLOCK "iDB_Simulation"
+{ S7_Optimized_Access := 'TRUE' }
+VERSION : 0.1
+NON_RETAIN
+"FB_Simulation"
+
+BEGIN
+
+END_DATA_BLOCK
+
+ORGANIZATION_BLOCK "Main"
+TITLE = "Main Program Sweep (Cycle)"
+{ S7_Optimized_Access := 'TRUE' }
+VERSION : 0.1
+
+BEGIN
+	IF "DB_Station".simulationOn THEN
+	    "iDB_Simulation"(status := "DB_Station".status,
+	                     rangeMax := "DB_Station".config.dpRangeMax,
+	                     eStopPressed := "DB_Station".simEStopPressed,
+	                     levelLow := "DB_Station".simLevelLow,
+	                     pumpFail := "DB_Station".simPumpFail,
+	                     wireBreak1 := "DB_Station".simWireBreak1,
+	                     noCleaning := "DB_Station".simNoCleaning,
+	                     inputs => "DB_Station".inputs);
+	ELSE
+	    // Gerçek donanım: fiziksel girişleri "DB_Station".inputs alanına burada aktarın
+	    ;
+	END_IF;
+
+	"iDB_FilterStation"(command := "DB_Station".command,
+	                    inputs := "DB_Station".inputs,
+	                    config := "DB_Station".config,
+	                    status => "DB_Station".status);
+
+	// Gerçek donanım: "DB_Station".status içindeki pompa ve vana bitlerini çıkışlara burada aktarın
+
+	// HMI butonları tek çevrimlik komuttur
+	"DB_Station".command.start := FALSE;
+	"DB_Station".command.stop := FALSE;
+	"DB_Station".command.reset := FALSE;
+	"DB_Station".command.wash1 := FALSE;
+	"DB_Station".command.wash2 := FALSE;
+END_ORGANIZATION_BLOCK
